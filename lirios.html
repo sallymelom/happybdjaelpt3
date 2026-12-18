@@ -1,0 +1,584 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Ramo de lirios</title>
+<meta name="claude:search" content="Ramo de lirios rosados con rosas, hojas, papel de regalo, moño y una mariposa azul, dibujado con letras sobre fondo oscuro. Gira solo; se arrastra para moverlo y se pellizca o usa la rueda para acercarse. Sirve como regalo romántico.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+
+<!-- ===================== ESTILOS ===================== -->
+<style>
+:root { color-scheme: dark; }
+html, body { height: 100%; margin: 0; background: #050505; overflow: hidden; }
+canvas { display: block; touch-action: none; }
+#zoombar { position: fixed; right: 14px; top: calc(14px + env(safe-area-inset-top, 0px)); display: flex; flex-direction: column; gap: 10px; }
+#zoombar button {
+  width: 44px; height: 44px; border-radius: 50%; cursor: pointer;
+  border: 1px solid rgba(255, 150, 200, .6); background: rgba(255, 110, 170, .14);
+  color: #ffc2de; font: 600 22px system-ui, sans-serif; line-height: 1;
+}
+#zoombar button:focus-visible { outline: 2px solid #ffc2de; outline-offset: 2px; }
+</style>
+</head>
+
+<body>
+<canvas id="c"></canvas>
+<div id="zoombar">
+  <button id="zin" aria-label="Acercar">+</button>
+  <button id="zout" aria-label="Alejar">−</button>
+  <button id="zreset" aria-label="Volver a la vista inicial">⟲</button>
+</div>
+
+<script>
+/* ================================================================
+   1. CONFIGURACIÓN Y COLORES
+   ================================================================ */
+const TAU = Math.PI * 2, GOLDEN = Math.PI * (3 - Math.sqrt(5));
+const CAM = 17, VIEW_W = 6.7, CENTER_H = 1.05;     // cámara
+const INTRO = 4, LOOP = 11;                        // segundos de entrada y de vuelta completa
+const MIN_ZOOM = 1, MAX_ZOOM = 5;
+const SP = 0.058;                                  // separación entre puntos (más chico = más detalle y más lento)
+const LILY_LENGTH = 1.22, PETAL_W = 0.33, SEPAL_W = 0.22, ROSE_SIZE = 0.43;
+const DOME = [0, -0.45, 0];
+const BG = [5, 5, 5], BRIGHTNESS = 1.22, CELL_FILL = 0.56;
+
+const C = {
+  white: [255, 242, 248], pink: [250, 98, 168], deep: [214, 14, 100], spot: [122, 0, 44], throat: [190, 216, 84],
+  filament: [224, 226, 172], anther: [164, 60, 16], stigma: [150, 70, 110],
+  rosePink: [244, 150, 150], rosePinkD: [128, 34, 52], roseCream: [250, 230, 188], roseCreamD: [146, 98, 56],
+  leafL: [104, 158, 74], leafD: [16, 46, 26], paperL: [246, 164, 184], paperD: [150, 62, 92],
+  ribbonL: [255, 236, 226], ribbonD: [176, 120, 124], morphoL: [120, 222, 255], morphoB: [26, 120, 246], morphoE: [22, 34, 84]
+};
+
+// Materiales y las letras con que se dibuja cada uno (oscuro, medio, claro)
+const [EMPTY, LILY, STAMEN, ROSE, LEAF, PAPER, RIBBON, WING] = [0, 1, 2, 3, 4, 5, 6, 7];
+const TOKENS = [[" ", " ", " "], ["~;", "lily()", "bloom{}lily()"], ["i;", "ij", "01"], ["(;)", "rose()", "rose(){}"],
+  [";,", "leaf;", "leaf()"], [":;", "wrap=", "paper[]="], ["=-", "bow()", "ribbon[]"], ["\\/", "fly()", "morpho{}"]];
+const SHINE   = [0, 0.13, 0.25, 0.04, 0.12, 0.10, 0.38, 0.30];
+const AMBIENT = [0, 0.50, 0.54, 0.46, 0.38, 0.60, 0.58, 0.66];
+const KEY = norm3([-0.50, 0.68, 0.54]), RIM = norm3([0.80, 0.35, 0.10]);
+
+
+/* ================================================================
+   2. FUNCIONES AUXILIARES
+   ================================================================ */
+const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+const rad = d => d * Math.PI / 180;
+function smooth(lo, hi, x) { x = clamp((x - lo) / (hi - lo), 0, 1); return x * x * (3 - 2 * x); }
+const mix = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+const scl = (a, k) => [a[0] * k, a[1] * k, a[2] * k];
+const plus = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const minus = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const dot3 = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross3 = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+function norm3(a) { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; }
+
+// Interpolación lineal entre puntos (xs crecientes); fuera de rango repite el extremo
+function interp(x, xs, ys) {
+  if (x <= xs[0]) return ys[0];
+  for (let i = 1; i < xs.length; i++) if (x <= xs[i]) return ys[i - 1] + (ys[i] - ys[i - 1]) * (x - xs[i - 1]) / (xs[i] - xs[i - 1]);
+  return ys[ys.length - 1];
+}
+
+// Números aleatorios con semilla: el ramo siempre sale igual
+let seed = 4;
+function rnd() { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }
+const uni = (a, b) => a + (b - a) * rnd();
+const gauss = () => Math.sqrt(-2 * Math.log(rnd() + 1e-9)) * Math.cos(TAU * rnd());
+
+const direction = (polar, az) => [Math.sin(polar) * Math.sin(az), Math.cos(polar), Math.sin(polar) * Math.cos(az)];
+
+// Ejes locales de una flor que apunta hacia "axis" y gira "spin"
+function flowerFrame(axis, spin) {
+  const ref = Math.abs(axis[1]) > 0.9 ? [0, 0, 1] : [0, 1, 0];
+  const side = norm3(cross3(ref, axis)), other = cross3(side, axis), c = Math.cos(spin), s = Math.sin(spin);
+  return [plus(scl(side, c), scl(other, s)), axis, minus(scl(other, c), scl(side, s))];
+}
+const toWorld = (l, F) => plus(plus(scl(F[0], l[0]), scl(F[1], l[1])), scl(F[2], l[2]));
+
+function bezier(p, n) {
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const t = i / (n - 1), u = 1 - t;
+    out.push([0, 1, 2].map(k => u * u * u * p[0][k] + 3 * t * u * u * p[1][k] + 3 * t * t * u * p[2][k] + t * t * t * p[3][k]));
+  }
+  return out;
+}
+
+
+/* ================================================================
+   3. NUBE DE PUNTOS (todo el ramo se arma con puntos)
+   ================================================================ */
+const B = { pos: [], nrm: [], col: [], mat: [] };
+
+function addPoint(p, n, c, m) { B.pos.push(p[0], p[1], p[2]); B.nrm.push(n[0], n[1], n[2]); B.col.push(c[0], c[1], c[2]); B.mat.push(m); }
+
+// Superficie en grilla g[i][j]: calcula la normal de cada punto con sus vecinos
+function addGrid(g, colorAt, mat, keep) {
+  const R = g.length, Cn = g[0].length;
+  for (let i = 0; i < R; i++) for (let j = 0; j < Cn; j++) {
+    if (keep && !keep(i, j)) continue;
+    const du = minus(g[Math.min(i + 1, R - 1)][j], g[Math.max(i - 1, 0)][j]);
+    const dv = minus(g[i][Math.min(j + 1, Cn - 1)], g[i][Math.max(j - 1, 0)]);
+    addPoint(g[i][j], norm3(cross3(du, dv)), colorAt(i, j), mat);
+  }
+}
+
+// Tubo fino a lo largo de un camino (tallos, estambres, cuerpo)
+function addTube(path, radiusAt, color, mat, ring = 5) {
+  for (let i = 0; i < path.length; i++) {
+    const t = norm3(minus(path[Math.min(i + 1, path.length - 1)], path[Math.max(i - 1, 0)]));
+    const side = norm3(cross3(t, [0.31, 0.22, 0.92])), up = cross3(side, t), r = radiusAt(i / (path.length - 1));
+    for (let k = 0; k < ring; k++) {
+      const a = TAU * k / ring, n = plus(scl(side, Math.cos(a)), scl(up, Math.sin(a)));
+      addPoint(plus(path[i], scl(n, r)), n, color, mat);
+    }
+  }
+}
+
+
+/* ================================================================
+   4. FLORES: lirios, rosas y hojas
+   ================================================================ */
+let lilyDirs = [], roseDirs = [];
+
+// Reparte 9 lirios en dos anillos y las rosas en los huecos
+function arrange() {
+  for (const [count, polar, turn] of [[3, 27, 30], [6, 70, 0]]) {
+    for (let k = 0; k < count; k++) lilyDirs.push(direction(rad(polar + uni(-3, 3)), TAU * k / count + rad(turn + uni(-4, 4))));
+  }
+  for (let i = 0; i < 9000; i++) {
+    const s = norm3([gauss(), gauss(), gauss()]);
+    if (s[1] <= Math.cos(rad(93))) continue;
+    if (lilyDirs.some(l => dot3(s, l) > Math.cos(0.30))) continue;
+    if (roseDirs.every(o => dot3(s, o) < Math.cos(0.42))) roseDirs.push(s);
+  }
+}
+
+function petalColor(s, v) {
+  const edge = 0.80 + 0.06 * Math.sin(23 * s + 2 * Math.sign(v)) - 0.22 * smooth(0.55, 1, s);
+  const blush = smooth(edge + 0.14, edge - 0.40, Math.abs(v)) * (0.25 + 0.75 * smooth(1.04, 0.62, s));
+  let c = mix(C.white, C.pink, blush);
+  c = mix(c, C.deep, 0.80 * Math.exp(-((v / (0.46 - 0.22 * s)) ** 2)) * smooth(1.02, 0.50, s));
+  const vein = 0.5 + 0.5 * Math.cos(v * 30 * (1 - 0.15 * s));
+  c = mix(c, C.deep, 0.20 * vein ** 3 * blush);
+  c = mix(c, C.white, 0.28 * Math.exp(-((v / 0.055) ** 2)) * smooth(0.95, 0.60, s));
+  c = mix(c, C.white, 0.55 * smooth(0.26, 0.10, s));
+  c = mix(c, C.throat, smooth(0.30, 0.12, s) * Math.exp(-((v / 0.30) ** 2)));
+  return scl(c, 0.60 + 0.40 * smooth(0, 0.20, s));
+}
+
+function buildLily(axis) {
+  const F = flowerFrame(axis, uni(0, TAU)), size = uni(0.95, 1.06);
+  const origin = plus(DOME, scl(axis, 1.80)), place = l => plus(toWorld(scl(l, size), F), origin);
+  const knots = [0, 0.2, 0.4, 0.6, 0.8, 1];
+  const ns = Math.floor(LILY_LENGTH / SP);
+
+  for (let k = 0; k < 6; k++) {                       // 3 pétalos + 3 sépalos alternados
+    const sepal = k % 2, width = sepal ? SEPAL_W : PETAL_W, phi = TAU * k / 6, wave = uni(0, TAU);
+    const degrees = sepal ? [26, 43, 64, 88, 124, 176] : [22, 38, 56, 76, 108, 158];
+    const nv = Math.max(7, Math.floor(2 * width / SP)), step = LILY_LENGTH / (ns - 1);
+    const freckles = Array.from({ length: sepal ? 30 : 46 }, () => [0.16 + 0.48 * Math.pow(rnd(), 0.9), uni(-0.7, 0.7), uni(0.010, 0.018)]);
+
+    // Curva del pétalo: cada tramo se inclina más al abrirse
+    let rr = 0.05, hh = 0;
+    const curve = [];
+    for (let i = 0; i < ns; i++) {
+      const th = rad(interp(i / (ns - 1), knots, degrees));
+      rr += Math.sin(th) * step; hh += Math.cos(th) * step;
+      curve.push([Math.max(rr, 0.01), hh, Math.sin(th), Math.cos(th)]);
+    }
+    const grid = [], cols = [];
+    for (let i = 0; i < ns; i++) {
+      const s = i / (ns - 1), [r, h, sn, cs] = curve[i], row = [], crow = [];
+      const shape = Math.pow(Math.max(Math.sin(Math.PI * Math.pow(0.07 + 0.93 * s, 0.95)), 0), 0.80);
+      for (let j = 0; j < nv; j++) {
+        const v = -1 + 2 * j / (nv - 1), w = 17 * s + wave + 1.2 * Math.sign(v);
+        const lift = (0.17 * v * v - 0.055 * Math.exp(-((v / 0.16) ** 2))) * shape * width / 0.29 + 0.05 * Math.sin(w) * Math.abs(v) ** 2.5 * shape;
+        const radial = r - lift * cs, height = h + lift * sn, across = v * shape * width;
+        row.push(place([radial * Math.cos(phi) - across * Math.sin(phi), height, radial * Math.sin(phi) + across * Math.cos(phi)]));
+        let c = petalColor(s, v), peak = 0;
+        for (const f of freckles) {                   // pecas oscuras
+          const ds = (s - f[0]) * LILY_LENGTH / 1.5, dv = (v - f[1]) * width;
+          peak = Math.max(peak, Math.exp(-(ds * ds + dv * dv) / (f[2] * f[2])));
+        }
+        crow.push(mix(c, C.spot, 0.92 * Math.min(1.25 * peak, 1)));
+      }
+      grid.push(row); cols.push(crow);
+    }
+    addGrid(grid, (i, j) => cols[i][j], LILY);
+  }
+
+  for (let k = 0; k < 7; k++) {                       // 6 estambres y 1 pistilo
+    const pistil = k === 6, angle = TAU * (k + 0.5) / 6, out = [Math.cos(angle), 0, Math.sin(angle)];
+    const reach = pistil ? 0.90 : 0.72, spread = pistil ? 0.14 : 0.46, up = [0, 1, 0];
+    const path = bezier([scl(up, 0.05), plus(scl(up, reach * 0.4), scl(out, 0.17 * spread)),
+      plus(scl(up, reach * 0.8), scl(out, 0.38 * spread)), plus(scl(up, reach), scl(out, spread))], 12).map(place);
+    addTube(path, () => pistil ? 0.02 : 0.013, C.filament, STAMEN, 4);
+    const tip = path[path.length - 1];
+    for (let n = 0; n < 40; n++) {                    // antera (café) o estigma (rosado)
+      const d = norm3([gauss(), gauss(), gauss()]);
+      addPoint(plus(tip, [d[0] * (pistil ? 0.05 : 0.09) * size, d[1] * 0.035 * size, d[2] * 0.04 * size]), d, pistil ? C.stigma : C.anther, STAMEN);
+    }
+  }
+}
+
+function buildRose(axis, light, dark, spin) {
+  const F = flowerFrame(axis, spin), origin = plus(DOME, scl(axis, 1.60));
+  for (let k = 0; k < 17; k++) {                      // 17 pétalos en espiral
+    const q = k / 16, reach = ROSE_SIZE * (0.95 + 0.22 * q), span = 1.35 - 0.50 * q;
+    const ns = Math.max(6, Math.floor(0.75 * reach / SP)), nu = Math.max(6, Math.floor(2 * span * ROSE_SIZE * (0.25 + 0.75 * q) / SP));
+    const lean = rad(3 + 62 * Math.pow(q, 1.15)), grid = [], cols = [];
+    for (let i = 0; i < ns; i++) {
+      const s = 0.25 + 0.75 * i / (ns - 1), row = [], crow = [];
+      for (let j = 0; j < nu; j++) {
+        const u = -1 + 2 * j / (nu - 1), curl = 0.55 * q * smooth(0.62, 1, s), edge = 1 - 0.20 * Math.pow(Math.abs(u), 2.6);
+        const radius = 0.035 + 0.11 * q + reach * s * edge * Math.sin(lean) * 0.80 + 0.11 * curl + 0.03 * u * (1 - 0.4 * q);
+        const height = reach * s * edge * Math.cos(lean) * (1 - 0.12 * q) - 0.09 * curl + 0.06 * (1 - q);
+        const a = GOLDEN * k + u * span;
+        row.push(plus(origin, toWorld([radius * Math.cos(a), height, radius * Math.sin(a)], F)));
+        const tone = smooth(0.62, 1, s) * (0.85 + 0.15 * q) + 0.08 * Math.sin(k * 2.1);
+        crow.push(scl(mix(dark, light, clamp(tone, 0, 1)), 1 - 0.45 * smooth(0.70, 1.22, radius / ROSE_SIZE)));
+      }
+      grid.push(row); cols.push(crow);
+    }
+    addGrid(grid, (i, j) => cols[i][j], ROSE);
+  }
+}
+
+function buildLeaves() {
+  const count = Math.floor(TAU * 2 * 1.56 * 1.56 / ((1.3 * SP) ** 2));   // cúpula verde bajo las flores
+  for (let i = 0; i < count; i++) {
+    const h = 1 - 2 * (i + 0.5) / count;
+    if (h <= -0.37) continue;
+    const ring = Math.sqrt(1 - h * h), d = [ring * Math.sin(GOLDEN * i), h, ring * Math.cos(GOLDEN * i)];
+    if (roseDirs.some(r => dot3(d, r) > Math.cos(0.20))) continue;
+    const polar = Math.acos(h), turn = Math.atan2(d[0], d[2]);
+    const tone = 0.28 + 0.22 * Math.sin(9 * turn + 14 * polar) * Math.sin(17 * polar - 4 * turn);
+    addPoint(plus(DOME, scl(d, 1.56)), d, scl(mix(C.leafD, C.leafL, tone), 0.6), LEAF);
+  }
+  for (let k = 0; k < 26; k++) {                      // hojas largas que salen por los costados
+    const axis = direction(rad(uni(58, 86)), TAU * (k + uni(-0.3, 0.3)) / 26);
+    if (lilyDirs.some(l => dot3(l, axis) > Math.cos(0.36))) continue;
+    let side = norm3(cross3(axis, [0, 1, 0]));
+    side = norm3(plus(side, scl(cross3(axis, side), uni(-0.5, 0.5))));
+    const back = cross3(side, axis), length = uni(0.95, 1.25), width = uni(0.13, 0.19);
+    const ns = Math.max(8, Math.floor(length / SP)), nv = Math.max(5, Math.floor(2 * width / SP)), grid = [], cols = [];
+    for (let i = 0; i < ns; i++) {
+      const s = i / (ns - 1), w = width * Math.pow(Math.sin(Math.PI * Math.pow(s, 0.8)), 0.8), row = [], crow = [];
+      for (let j = 0; j < nv; j++) {
+        const v = -1 + 2 * j / (nv - 1);
+        row.push(plus(plus(plus(DOME, scl(axis, 1.45 + length * s)), scl(side, w * v)), scl(back, 0.22 * s * s + 0.05 * Math.abs(v))));
+        crow.push(mix(C.leafD, C.leafL, clamp(0.35 + 0.45 * s - 0.35 * Math.exp(-((v / 0.22) ** 2)) + uni(-0.1, 0.1), 0, 1)));
+      }
+      grid.push(row); cols.push(crow);
+    }
+    addGrid(grid, (i, j) => cols[i][j], LEAF);
+  }
+}
+
+
+/* ================================================================
+   5. ENVOLTORIO: papel y moño
+   ================================================================ */
+function buildPaper() {
+  const sp = SP * 1.5, stops = [0, 0.10, 0.16, 0.50, 0.78, 1.0, 1.2];
+  const radii = [0.95, 0.42, 0.36, 1.34, 2.16, 2.76, 3.18], heights = [-5.15, -4.42, -4.10, -2.10, -0.80, 0.02, 0.52];
+  [[5, 0.2, 0], [6, 0.75, 0.09]].forEach(([corners, turn, gap], layer) => {
+    const na = Math.floor(TAU * 2.5 / sp), ns = Math.floor(6.4 / sp), grid = [], cols = [], keepArr = [];
+    for (let i = 0; i < ns; i++) {
+      const s = i / (ns - 1), row = [], crow = [], krow = [];
+      for (let j = 0; j < na; j++) {
+        const a = TAU * j / na, wedge = Math.abs(((a / TAU * corners + turn) % 1) * 2 - 1);
+        const q = s * (0.84 + (0.25 - 0.05 * layer) * Math.pow(wedge, 1.2));
+        const fold = Math.sin(a * corners * 3 + 1.4 * layer) + 0.5 * Math.sin(a * corners * 5 + 2.0);
+        let r = interp(q, stops, radii) + gap * smooth(0.2, 0.8, q);
+        r *= 1 + 0.040 * fold * smooth(0.02, 0.35, q) * (1 - 0.45 * q) + 0.05 * fold * smooth(0.12, 0, q);
+        const y = interp(q, stops, heights) - 0.10 * layer * smooth(0.3, 0.9, q);
+        row.push([r * Math.sin(a), y, r * Math.cos(a)]);
+        const tone = 0.62 + 0.10 * fold + 0.22 * smooth(0.35, 1, s) - 0.45 * Math.exp(-(((q - 0.14) / 0.06) ** 2));
+        crow.push(mix(mix(C.paperD, C.paperL, clamp(tone, 0, 1)), [255, 226, 232], 0.75 * smooth(0.975, 0.99, s)));
+        krow.push(((i * 0.7548776662 + j * 0.5698402910) % 1 * 7) % 1 < 1.15 * r / 2.9);   // menos puntos abajo
+      }
+      grid.push(row); cols.push(crow); keepArr.push(krow);
+    }
+    addGrid(grid, (i, j) => cols[i][j], PAPER, (i, j) => keepArr[i][j]);
+  });
+}
+
+function buildRibbon() {
+  const na = Math.floor(TAU * 0.5 / SP), nh = Math.max(6, Math.floor(0.34 / SP)), band = [];
+  for (let i = 0; i < nh; i++) {
+    const h = -1 + 2 * i / (nh - 1), r = 0.44 + 0.03 * Math.cos(h * 2.5), row = [];
+    for (let j = 0; j < na; j++) { const a = TAU * j / na; row.push([r * Math.sin(a), -4.22 + 0.17 * h, r * Math.cos(a)]); }
+    band.push(row);
+  }
+  addGrid(band, i => mix(C.ribbonD, C.ribbonL, 0.8 + 0.2 * Math.sin(((i / (nh - 1)) * 2 - 1) * 9)), RIBBON);
+
+  const front = [0, -4.20, 0.52];
+  for (const sign of [-1, 1]) {                       // lazo y cola a cada lado
+    const loop = bezier([[0, 0, 0], [sign * 0.85, 0.80, 0.16], [sign * 1.45, -0.25, 0.20], [0, 0, 0.10]], 40);
+    const tail = bezier([[0, 0, 0.05], [sign * 0.20, -0.35, 0.22], [sign * 0.28, -0.75, 0.20], [sign * 0.62, -1.22, 0.30]], 28);
+    for (const [path, width, isLoop] of [[loop, 0.17, true], [tail, 0.13, false]]) {
+      const n = path.length, nv = Math.max(6, Math.floor(2 * width / SP)), grid = [];
+      for (let i = 0; i < n; i++) {
+        const t = i / (n - 1), tan = minus(path[Math.min(i + 1, n - 1)], path[Math.max(i - 1, 0)]);
+        const across = norm3(plus(scl(norm3(cross3(tan, [0, 0, 1])), 0.75), [0, 0, 0.66]));
+        const w = width * (0.35 + 0.65 * smooth(0, 0.3, t) * (isLoop ? smooth(1, 0.7, t) : 1)), row = [];
+        for (let j = 0; j < nv; j++) row.push(plus(plus(front, path[i]), scl(across, w * (-1 + 2 * j / (nv - 1)))));
+        grid.push(row);
+      }
+      addGrid(grid, (i, j) => mix(C.ribbonD, C.ribbonL, clamp(0.55 + 0.45 * Math.abs(-1 + 2 * j / (nv - 1)) + 0.2 * Math.sin(5 * i / n), 0, 1)), RIBBON);
+    }
+  }
+  for (let n = 0; n < 120; n++) { const d = norm3([gauss(), gauss(), gauss()]); addPoint(plus(front, [d[0] * 0.13, d[1] * 0.15, 0.08 + d[2] * 0.11]), d, C.ribbonL, RIBBON); }
+}
+
+
+/* ================================================================
+   6. MARIPOSA (sus puntos se mueven en cada cuadro)
+   ================================================================ */
+const fly = { wing: [], wingCol: [], body: [], bodyN: [], start: 0, count: 0 };
+
+function buildButterfly() {
+  const half = 0.675, step = SP * 0.7 / half;
+  for (let x = step; x < 1.1; x += step) for (let z = -1.1; z < 1.1; z += step) {
+    const r = Math.hypot(x, z), a = Math.atan2(z, x) * 180 / Math.PI;
+    const limit = Math.max(interp(a, [-12, 2, 22, 42, 58, 72], [0.40, 0.74, 0.96, 1.08, 0.80, 0]),
+                           interp(a, [-84, -70, -48, -28, -8, 6], [0, 0.55, 0.80, 0.80, 0.66, 0]));
+    if (r >= limit) continue;
+    const q = r / limit;
+    let c = mix(C.morphoL, C.morphoB, smooth(0.10, 0.62, q));
+    c = mix(c, C.morphoE, smooth(0.80, 0.88, q));
+    c = mix(c, [230, 240, 255], smooth(0.90, 0.93, q) * (Math.sin(a * 0.42) > 0.75 ? 1 : 0));
+    fly.wing.push([x * half, z * half]); fly.wingCol.push(c);
+  }
+  const tmp = { pos: [], nrm: [] };
+  const line = (pts, rad0) => { for (const p of pts) for (let k = 0; k < 4; k++) { const a = TAU * k / 4; tmp.pos.push(scl([p[0] + Math.cos(a) * rad0, p[1] + Math.sin(a) * rad0, p[2]], half)); tmp.nrm.push([Math.cos(a), Math.sin(a), 0]); } };
+  line(bezier([[0, 0.02, -0.52], [0, 0.02, -0.2], [0, 0.02, 0.1], [0, 0.02, 0.46]], 14), 0.07);
+  for (const sg of [-1, 1]) line(bezier([[0, 0.03, 0.42], [sg * 0.08, 0.1, 0.55], [sg * 0.16, 0.14, 0.7], [sg * 0.24, 0.16, 0.8]], 6), 0.012);
+  fly.body = tmp.pos; fly.bodyN = tmp.nrm;
+  fly.count = fly.wing.length * 2 + fly.body.length;
+}
+
+function flyPath(seconds) {
+  const phase = TAU * seconds / LOOP, early = Math.max(0, -seconds / INTRO);
+  const orbit = phase - TAU * 1.3 * Math.pow(early, 1.6);
+  const height = 2.15 + 0.28 * Math.sin(2 * phase + 0.6) + 0.10 * Math.sin(5 * phase);
+  return [2.30 * Math.sin(orbit) - 5.0 * Math.pow(early, 7), height - 6.6 * Math.pow(early, 1.4), (1.9 + 0.5 * early) * Math.cos(orbit)];
+}
+
+// Coloca las alas y el cuerpo en el mundo según el segundo actual
+function poseButterfly(seconds, P, N) {
+  const phase = TAU * seconds / LOOP, beat = Math.sin(30 * phase), flap = rad(24 + 40 * beat), c = Math.cos(flap), s = Math.sin(flap);
+  const ahead = norm3(minus(flyPath(seconds + 0.04), flyPath(seconds - 0.04)).map((v, i) => v * [1, 0.6, 1][i]));
+  const side = norm3(cross3([-0.15, 1, 0.75], ahead)), up = cross3(ahead, side), at = flyPath(seconds), F = [side, up, ahead];
+  let o = fly.start;
+  const put = (l, n) => {
+    const w = plus(toWorld(l, F), at), m = toWorld(n, F);
+    P[o * 3] = w[0]; P[o * 3 + 1] = w[1] - 0.05 * beat; P[o * 3 + 2] = w[2]; N[o * 3] = m[0]; N[o * 3 + 1] = m[1]; N[o * 3 + 2] = m[2]; o++;
+  };
+  for (const [x, z] of fly.wing) put([x * c, x * s, z], [-s, c, 0]);
+  for (const [x, z] of fly.wing) put([-x * c, x * s, z], [s, c, 0]);
+  fly.body.forEach((p, i) => put(p, fly.bodyN[i]));
+}
+
+
+/* ================================================================
+   7. ARMADO FINAL DEL RAMO
+   ================================================================ */
+const S = {};   // datos del ramo ya listos para dibujar
+
+function buildBouquet() {
+  seed = 4;
+  arrange();
+  buildPaper(); buildRibbon(); buildLeaves();
+  for (const a of roseDirs) { const cream = rnd() < 0.40; buildRose(a, cream ? C.roseCream : C.rosePink, cream ? C.roseCreamD : C.rosePinkD, uni(0, TAU)); }
+  for (const a of lilyDirs) buildLily(a);
+  buildButterfly();
+
+  const n = B.mat.length;
+  fly.start = n;
+  S.n = n + fly.count;
+  S.pos = new Float32Array(S.n * 3); S.nrm = new Float32Array(S.n * 3);
+  S.col = new Uint8Array(S.n * 3); S.mat = new Uint8Array(S.n); S.arrive = new Float32Array(S.n);
+  S.pos.set(B.pos); S.nrm.set(B.nrm); S.col.set(B.col); S.mat.set(B.mat);
+  // La mariposa: color y material fijos
+  for (let i = 0; i < fly.count; i++) {
+    const wi = i < fly.wing.length * 2 ? i % fly.wing.length : -1, c = wi >= 0 ? fly.wingCol[wi] : [92, 70, 62];
+    S.col.set(c, (n + i) * 3); S.mat[n + i] = WING;
+  }
+  // Entrada: el ramo se va armando de abajo hacia arriba
+  for (let i = 0; i < n; i++) {
+    const climb = clamp((S.pos[i * 3 + 1] + 5.2) / 7, 0, 1), m = S.mat[i];
+    S.arrive[i] = (m === PAPER || m === RIBBON) ? 0.70 * climb : (m === LILY || m === STAMEN) ? 0.02 + 0.80 * climb : 0.05 + 0.80 * climb;
+  }
+  B.pos = B.nrm = B.col = B.mat = null;
+}
+
+
+/* ================================================================
+   8. DIBUJO: puntos → celdas → letras
+   ================================================================ */
+const cv = document.getElementById("c"), ctx = cv.getContext("2d");
+let W, H, rs, cw, ch, cols, rows, gw, gh, focal, img, pix, near, owner, glyphs = [], tokenIdx = [];
+
+// Prepara el tamaño de la letra, la grilla y las letras pre-dibujadas
+function resize() {
+  rs = Math.min(window.devicePixelRatio || 1, 1.5);
+  W = window.innerWidth; H = window.innerHeight;
+  const base = Math.min(W, Math.round(H * 9 / 16)), fontPx = Math.max(8, Math.round(base * rs / 62));
+  const font = "bold " + fontPx + "px Consolas,Menlo,'DejaVu Sans Mono','Courier New',monospace";
+  const m = document.createElement("canvas").getContext("2d"); m.font = font;
+  cw = Math.max(3, Math.round(m.measureText("0").width)); ch = Math.max(5, Math.round(fontPx * 0.95));
+  cols = Math.ceil(W * rs / cw); rows = Math.ceil(H * rs / ch); gw = cols * cw; gh = rows * ch;
+  cv.width = gw; cv.height = gh; cv.style.width = W + "px"; cv.style.height = H + "px";
+  focal = base * rs * CAM / VIEW_W;
+  img = ctx.createImageData(gw, gh); pix = new Uint32Array(img.data.buffer);
+  near = new Float32Array(cols * rows); owner = new Int32Array(cols * rows);
+
+  // Cada letra se dibuja una sola vez y se guarda su "tinta" (0 a 1 por píxel)
+  const chars = [...new Set(TOKENS.flat().join(""))], g = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+  g.canvas.width = cw; g.canvas.height = ch; glyphs = {};
+  for (const c of chars) {
+    g.clearRect(0, 0, cw, ch); g.font = font; g.fillStyle = "#fff"; g.textBaseline = "middle"; g.fillText(c, 0, ch / 2 + 1);
+    const d = g.getImageData(0, 0, cw, ch).data, ink = new Float32Array(cw * ch);
+    for (let i = 0; i < ink.length; i++) ink[i] = CELL_FILL + (1 - CELL_FILL) * d[i * 4 + 3] / 255;
+    glyphs[c] = ink;
+  }
+  limitPan();
+}
+
+const t0 = performance.now();
+let lastTime = t0;
+
+function frame(now) {
+  const sec = (now - t0) / 1000, t = sec / INTRO, dt = Math.min((now - lastTime) / 1000, 0.05);
+  lastTime = now;
+  if (!cam.dragging) { cam.yaw += cam.vel * dt; cam.vel *= Math.pow(0.04, dt); }   // inercia al soltar
+
+  // Ángulos del cuadro: giro automático + lo que movió la persona
+  const phase = TAU * (sec - INTRO) / LOOP;
+  const yaw = phase + 0.62 * Math.sin(phase) + rad(30) + cam.yaw, tilt = rad(30) + cam.pitch;
+  const cy = Math.cos(yaw), sy = Math.sin(yaw), ct = Math.cos(tilt), st = Math.sin(tilt);
+  poseButterfly(sec - INTRO, S.pos, S.nrm);
+
+  // --- Proyección: cada punto cae en una celda; gana el más cercano ---
+  near.fill(Infinity); owner.fill(-1);
+  const k = focal * cam.zoom, ox = gw / 2 + cam.panX * (gw / W), oy = gh / 2 + cam.panY * (gh / H);
+  const R = Math.max(0, Math.round(cam.zoom * 0.55 - 0.3)), P = S.pos, intro = t < 1;
+  for (let i = 0; i < S.n; i++) {
+    if (intro && S.arrive[i] > t) continue;
+    const x = P[i * 3], y = P[i * 3 + 1], z = P[i * 3 + 2];
+    const z1 = -sy * x + cy * z, y2 = ct * y - st * z1, z2 = st * y + ct * z1, d = CAM - z2;
+    if (d < 2) continue;
+    const sc = k / d, cx = ((ox + sc * (cy * x + sy * z)) / cw) | 0, cr = ((oy - sc * (y2 + CENTER_H)) / ch) | 0;
+    if (cx < -R || cr < -R || cx >= cols + R || cr >= rows + R) continue;
+    for (let dy = -R; dy <= R; dy++) for (let dx = -R; dx <= R; dx++) {
+      const a = cx + dx, b = cr + dy;
+      if (a < 0 || b < 0 || a >= cols || b >= rows) continue;
+      const c = b * cols + a;
+      if (d < near[c]) { near[c] = d; owner[c] = i; }
+    }
+  }
+
+  // --- Cada celda: luz, color y letra ---
+  pix.fill(0xFF050505);
+  for (let r = 0; r < rows; r++) for (let q = 0; q < cols; q++) {
+    const c = r * cols + q, i = owner[c];
+    if (i < 0) continue;
+    const mat = S.mat[i], x = P[i * 3], y = P[i * 3 + 1], z = P[i * 3 + 2], nx = S.nrm[i * 3], ny = S.nrm[i * 3 + 1], nz = S.nrm[i * 3 + 2];
+    const z1 = -sy * x + cy * z, y2 = ct * y - st * z1, z2 = st * y + ct * z1, x1 = cy * x + sy * z;
+    const nz1 = -sy * nx + cy * nz;
+    let n = [cy * nx + sy * nz, ct * ny - st * nz1, st * ny + ct * nz1];
+    const view = norm3([-x1, -y2, CAM - z2]);
+    let facing = dot3(n, view);
+    if (facing < 0) { n = scl(n, -1); facing = -facing; }
+    const diffuse = Math.max((dot3(n, KEY) + 0.35) / 1.35, 0), rim = Math.max(dot3(n, RIM), 0) * (1 - facing) ** 2;
+    const mirror = Math.max(dot3(n, norm3(plus(KEY, view))), 0), amb = AMBIENT[mat];
+    const light = amb + (1.10 - amb) * diffuse + 0.30 * rim, spec = 255 * SHINE[mat] * mirror ** 24;
+    let rgb = [S.col[i * 3] * light + spec, S.col[i * 3 + 1] * light + spec, S.col[i * 3 + 2] * light + spec];
+    if (intro && mat !== WING) rgb = mix(rgb, [255, 244, 248], 0.7 * Math.exp(-(t - S.arrive[i]) * INTRO / 0.14));   // destello al aparecer
+
+    // Contorno suave donde un objeto queda delante de otro
+    const dn = near[c], nb = Math.min(q > 0 ? near[c - 1] : dn, q < cols - 1 ? near[c + 1] : dn, r > 0 ? near[c - cols] : dn, r < rows - 1 ? near[c + cols] : dn);
+    const f = BRIGHTNESS * (1 - 0.55 * smooth(0.10, 0.50, dn - nb));
+    const R8 = Math.min(255, rgb[0] * f), G8 = Math.min(255, rgb[1] * f), B8 = Math.min(255, rgb[2] * f);
+    const lum = 0.30 * R8 + 0.59 * G8 + 0.11 * B8;
+    if (lum < 6) continue;
+    const tok = TOKENS[mat][(lum > 52) + (lum > 118)], ink = glyphs[tok[(q + 5 * r) % tok.length]];
+    for (let py = 0; py < ch; py++) {
+      let o = (r * ch + py) * gw + q * cw;
+      for (let px = 0; px < cw; px++, o++) {
+        const a = ink[py * cw + px];
+        pix[o] = 0xFF000000 | ((B8 * a) << 16) | ((G8 * a) << 8) | (R8 * a);
+      }
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  requestAnimationFrame(frame);
+}
+
+
+/* ================================================================
+   9. CONTROLES: arrastrar, pellizcar, rueda y botones
+   ================================================================ */
+const cam = { yaw: 0, pitch: 0, vel: 0, zoom: 1, panX: 0, panY: 0, dragging: false };
+const pointers = new Map();
+let lastMoveTime = 0, pinch = null;
+const localPoint = e => { const r = cv.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+
+function limitPan() {
+  const mx = W * 0.6 * (cam.zoom - 1), my = H * 0.55 * (cam.zoom - 1);
+  cam.panX = clamp(cam.panX, -mx, mx); cam.panY = clamp(cam.panY, -my, my);
+}
+// Zoom que mantiene quieto el punto (px, py) de la pantalla
+function zoomAt(factor, px, py) {
+  const before = cam.zoom, after = clamp(before * factor, MIN_ZOOM, MAX_ZOOM), k = after / before;
+  cam.panX = (px - W / 2) - ((px - W / 2) - cam.panX) * k;
+  cam.panY = (py - H / 2) - ((py - H / 2) - cam.panY) * k;
+  cam.zoom = after; limitPan();
+}
+const resetView = () => Object.assign(cam, { yaw: 0, pitch: 0, vel: 0, zoom: 1, panX: 0, panY: 0 });
+
+cv.addEventListener("pointerdown", e => {
+  cv.setPointerCapture(e.pointerId); pointers.set(e.pointerId, localPoint(e)); pinch = null;
+  cam.dragging = pointers.size === 1; cam.vel = 0; lastMoveTime = performance.now();
+});
+cv.addEventListener("pointermove", e => {
+  if (!pointers.has(e.pointerId)) return;
+  const prev = pointers.get(e.pointerId), now = localPoint(e);
+  pointers.set(e.pointerId, now);
+  if (pointers.size === 1) {                          // un dedo: girar
+    const t = performance.now(), dt = Math.max((t - lastMoveTime) / 1000, 0.001), sl = Math.sqrt(cam.zoom);
+    const dx = (now.x - prev.x) * 0.012 / sl, dy = (now.y - prev.y) * 0.008 / sl;
+    cam.yaw += dx; cam.pitch = clamp(cam.pitch + dy, -0.6, 0.9); cam.vel = clamp(dx / dt, -8, 8); lastMoveTime = t;
+  } else if (pointers.size === 2) {                   // dos dedos: zoom y desplazamiento
+    const [a, b] = [...pointers.values()], dist = Math.hypot(a.x - b.x, a.y - b.y), mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+    if (pinch) { zoomAt(dist / pinch.dist, mid.x, mid.y); cam.panX += mid.x - pinch.x; cam.panY += mid.y - pinch.y; limitPan(); }
+    pinch = { dist, x: mid.x, y: mid.y };
+  }
+});
+function releasePointer(e) {
+  pointers.delete(e.pointerId); pinch = null; cam.dragging = false;
+  if (performance.now() - lastMoveTime > 80 || pointers.size === 1) cam.vel = 0;
+}
+cv.addEventListener("pointerup", releasePointer);
+cv.addEventListener("pointercancel", releasePointer);
+cv.addEventListener("wheel", e => { e.preventDefault(); const p = localPoint(e); zoomAt(Math.exp(-e.deltaY * 0.0015), p.x, p.y); }, { passive: false });
+
+document.getElementById("zin").onclick = () => zoomAt(1.5, W / 2 + cam.panX, H / 2 + cam.panY);
+document.getElementById("zout").onclick = () => zoomAt(1 / 1.5, W / 2 + cam.panX, H / 2 + cam.panY);
+document.getElementById("zreset").onclick = resetView;
+
+
+/* ================================================================
+   10. INICIO
+   ================================================================ */
+window.addEventListener("resize", resize);
+buildBouquet();
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
